@@ -1,4 +1,4 @@
-const { default: makeWASocket, DisconnectReason, useMultiFileAuthState } = require("@whiskeysockets/baileys");
+const { Client, LocalAuth } = require("whatsapp-web.js");
 const OpenAI = require("openai");
 const express = require("express");
 const cors = require("cors");
@@ -36,65 +36,59 @@ async function responderComGPT(numero, mensagem) {
   return resposta;
 }
 
-let sock;
+const client = new Client({
+  authStrategy: new LocalAuth(),
+  puppeteer: {
+    args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    headless: true,
+  },
+});
 
-async function conectarWhatsApp() {
-  const { state, saveCreds } = await useMultiFileAuthState("auth_info");
+client.on("qr", async (qr) => {
+  qrCodeAtual = await qrcode.toDataURL(qr);
+  statusConexao = "aguardando_qr";
+  console.log("📱 QR Code gerado! Acesse /qr para escanear");
+});
 
-  sock = makeWASocket({
-    auth: state,
-    printQRInTerminal: false,
-  });
+client.on("ready", () => {
+  statusConexao = "conectado";
+  qrCodeAtual = null;
+  console.log("✅ WhatsApp conectado!");
+});
 
-  sock.ev.on("creds.update", saveCreds);
+client.on("disconnected", () => {
+  statusConexao = "desconectado";
+  console.log("❌ WhatsApp desconectado!");
+  client.initialize();
+});
 
-  sock.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect, qr } = update;
+client.on("message", async (msg) => {
+  if (msg.fromMe) return;
+  if (msg.from === "status@broadcast") return;
+  if (msg.from.includes("broadcast")) return;
+  if (msg.from.includes("@g.us")) return; // ignora grupos
+  
+  const numero = msg.from;
+  const texto = msg.body;
+  if (!texto) return;
 
-    if (qr) {
-      qrCodeAtual = await qrcode.toDataURL(qr);
-      statusConexao = "aguardando_qr";
-      console.log("📱 QR Code gerado! Acesse http://localhost:3001/qr para escanear");
-    }
+  console.log(`📩 Mensagem de ${numero}: ${texto}`);
 
-    if (connection === "close") {
-      statusConexao = "desconectado";
-      qrCodeAtual = null;
-      const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-      if (shouldReconnect) {
-        console.log("Reconectando...");
-        conectarWhatsApp();
-      }
-    } else if (connection === "open") {
-      statusConexao = "conectado";
-      qrCodeAtual = null;
-      console.log("✅ WhatsApp conectado!");
-    }
-  });
+  if (assumidos.has(numero)) {
+    console.log(`👤 Vendedor já assumiu ${numero}`);
+    return;
+  }
 
-  sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") return;
-    for (const msg of messages) {
-      if (msg.key.fromMe) continue;
-      if (!msg.message) continue;
-      const numero = msg.key.remoteJid;
-      const texto =
-        msg.message.conversation ||
-        msg.message.extendedTextMessage?.text ||
-        msg.message.imageMessage?.caption || "";
-      if (!texto) continue;
-      console.log(`📩 Mensagem de ${numero}: ${texto}`);
-      if (assumidos.has(numero)) continue;
-      try {
-        const resposta = await responderComGPT(numero, texto);
-        await sock.sendMessage(numero, { text: resposta });
-        console.log(`🤖 GPT respondeu: ${resposta}`);
-      } catch (error) {
-        console.error("Erro ao responder:", error);
-      }
-    }
-  });
-}
+  try {
+    const resposta = await responderComGPT(numero, texto);
+    await msg.reply(resposta);
+    console.log(`🤖 GPT respondeu para ${numero}: ${resposta}`);
+  } catch (error) {
+    console.error("Erro ao responder:", error);
+  }
+});
+
+client.initialize();
 
 // Página do QR Code
 app.get("/qr", (req, res) => {
@@ -130,7 +124,7 @@ app.get("/qr", (req, res) => {
           <h2 style="color:#16a34a">🐺 Wolf System — Conectar WhatsApp</h2>
           <p>Escaneie o QR Code com seu WhatsApp</p>
           <img src="${qrCodeAtual}" style="border-radius:12px;margin:20px 0" />
-          <p style="color:#6b7280;font-size:12px">A página atualiza automaticamente</p>
+          <p style="color:#6b7280;font-size:12px">A página atualiza automaticamente em 30s</p>
           <script>setTimeout(() => location.reload(), 30000)</script>
         </div>
       </body>
@@ -154,7 +148,7 @@ app.post("/devolver", (req, res) => {
 app.post("/enviar", async (req, res) => {
   const { numero, mensagem } = req.body;
   try {
-    await sock.sendMessage(`${numero}@s.whatsapp.net`, { text: mensagem });
+    await client.sendMessage(`${numero}@c.us`, mensagem);
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
@@ -162,12 +156,14 @@ app.post("/enviar", async (req, res) => {
 });
 
 app.get("/status", (req, res) => {
-  res.json({ status: statusConexao, assumidos: [...assumidos], conversas_ativas: Object.keys(conversas).length });
+  res.json({ 
+    status: statusConexao, 
+    assumidos: [...assumidos], 
+    conversas_ativas: Object.keys(conversas).length 
+  });
 });
 
 app.listen(process.env.PORT || 3001, () => {
   console.log(`🚀 Servidor rodando na porta ${process.env.PORT || 3001}`);
   console.log(`📱 Acesse http://localhost:3001/qr para conectar o WhatsApp`);
 });
-
-conectarWhatsApp();
