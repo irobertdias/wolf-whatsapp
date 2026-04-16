@@ -1,3 +1,5 @@
 node_modules
-auth_info
 .env
+.wwebjs_auth
+.wwebjs_cache
+auth_info
