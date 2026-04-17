@@ -268,6 +268,168 @@ app.get("/status", (req, res) => {
   res.json({ sessoes: todasSessoes, total: todasSessoes.length });
 });
 
+// ============ WEBHOOK META (WABA) ============
+
+// Verificação do webhook pela Meta
+app.get("/webhook/meta", (req, res) => {
+  const mode = req.query["hub.mode"];
+  const token = req.query["hub.verify_token"];
+  const challenge = req.query["hub.challenge"];
+
+  if (mode === "subscribe" && token) {
+    // Verifica se o token bate com alguma conexão WABA
+    supabase.from("conexoes_waba").select("*").eq("webhook_token", token).eq("ativo", true)
+      .then(({ data }) => {
+        if (data && data.length > 0) {
+          console.log(`✅ Webhook Meta verificado para workspace ${data[0].workspace_id}`);
+          res.status(200).send(challenge);
+        } else {
+          console.log("❌ Webhook token inválido:", token);
+          res.sendStatus(403);
+        }
+      });
+  } else {
+    res.sendStatus(403);
+  }
+});
+
+// Recebe mensagens da Meta
+app.post("/webhook/meta", async (req, res) => {
+  res.sendStatus(200); // Responde imediatamente para a Meta
+
+  try {
+    const body = req.body;
+    if (body.object !== "whatsapp_business_account") return;
+
+    for (const entry of body.entry || []) {
+      const wabaId = entry.id;
+
+      // Busca conexão pelo WABA ID
+      const { data: conexao } = await supabase
+        .from("conexoes_waba")
+        .select("*")
+        .eq("waba_id", wabaId)
+        .eq("ativo", true)
+        .single();
+
+      if (!conexao) continue;
+
+      const workspaceId = conexao.workspace_id;
+
+      for (const change of entry.changes || []) {
+        const value = change.value;
+        if (!value?.messages) continue;
+
+        for (const msg of value.messages) {
+          if (msg.type !== "text") continue;
+
+          const numeroRaw = msg.from;
+          const texto = msg.text?.body;
+          if (!texto || !numeroRaw) continue;
+
+          // Pega nome do contato
+          const contatos = value.contacts || [];
+          const contato = contatos.find(c => c.wa_id === msg.from);
+          const nomeContato = contato?.profile?.name || `+${numeroRaw}`;
+
+          console.log(`📩 [WABA:${workspaceId}] De ${nomeContato} (${numeroRaw}): ${texto.substring(0, 50)}`);
+
+          // Salva mensagem do cliente
+          await salvarMensagem(workspaceId, conexao.nome || "Fila Principal", numeroRaw, texto, "cliente", nomeContato);
+
+          // Verifica se atendente assumiu
+          const sessaoWaba = sessoesWaba[workspaceId];
+          if (sessaoWaba?.assumidos?.has(numeroRaw)) continue;
+
+          // Busca config IA do workspace
+          const sessao = sessoes[workspaceId];
+          if (!sessao?.configIA?.apiKey) continue;
+
+          // Responde com IA
+          try {
+            const resposta = await responderComIA(sessao, numeroRaw, texto);
+            await enviarMensagemWaba(conexao, numeroRaw, resposta);
+            await salvarMensagem(workspaceId, conexao.nome || "Fila Principal", numeroRaw, resposta, "bot", nomeContato);
+            console.log(`🤖 [WABA:${workspaceId}] IA respondeu para ${nomeContato}`);
+          } catch (e) {
+            console.error(`Erro ao responder WABA [WS:${workspaceId}]:`, e.message);
+          }
+        }
+      }
+    }
+  } catch (error) {
+    console.error("Erro no webhook Meta:", error.message);
+  }
+});
+
+// Envia mensagem via API Meta
+async function enviarMensagemWaba(conexao, numero, mensagem) {
+  const response = await fetch(`https://graph.facebook.com/v19.0/${conexao.phone_number_id}/messages`, {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${conexao.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      messaging_product: "whatsapp",
+      to: numero,
+      type: "text",
+      text: { body: mensagem },
+    }),
+  });
+  const data = await response.json();
+  if (data.error) throw new Error(data.error.message);
+  return data;
+}
+
+// Mapa de assumidos para WABA
+const sessoesWaba = {};
+
+// Salva conexão WABA
+app.post("/waba/salvar", async (req, res) => {
+  const { workspaceId, nome, phoneNumberId, wabaId, token, webhookToken } = req.body;
+  if (!workspaceId || !phoneNumberId || !token) {
+    return res.status(400).json({ success: false, error: "Campos obrigatórios faltando" });
+  }
+  try {
+    // Desativa conexões antigas do workspace
+    await supabase.from("conexoes_waba").update({ ativo: false }).eq("workspace_id", workspaceId);
+    // Cria nova conexão
+    const { data, error } = await supabase.from("conexoes_waba").insert([{
+      workspace_id: workspaceId,
+      nome: nome || "WhatsApp API",
+      phone_number_id: phoneNumberId,
+      waba_id: wabaId,
+      token,
+      webhook_token: webhookToken || workspaceId,
+      ativo: true,
+    }]).select().single();
+    if (error) throw error;
+    if (!sessoesWaba[workspaceId]) sessoesWaba[workspaceId] = { assumidos: new Set() };
+    console.log(`✅ WABA configurada para workspace ${workspaceId}`);
+    res.json({ success: true, data });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Testa conexão WABA
+app.post("/waba/testar", async (req, res) => {
+  const { phoneNumberId, token } = req.body;
+  try {
+    const response = await fetch(`https://graph.facebook.com/v19.0/${phoneNumberId}`, {
+      headers: { "Authorization": `Bearer ${token}` },
+    });
+    const data = await response.json();
+    if (data.error) return res.json({ success: false, error: data.error.message });
+    res.json({ success: true, nome: data.display_phone_number || data.verified_name });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// ============ FIM WEBHOOK META ============
+
 app.listen(process.env.PORT || 3001, () => {
   console.log(`🚀 Wolf WhatsApp rodando na porta ${process.env.PORT || 3001}`);
   console.log(`🐺 Aguardando clientes conectarem seus WhatsApps...`);
