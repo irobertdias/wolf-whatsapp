@@ -1,15 +1,16 @@
 module.exports = function carregar_webhook(ctx) {
   let {
+    formatarErroMetaWaba,
+    sessoes,
     fs,
     path,
     AUDIOS_DIR,
     app,
     supabase,
-    sessoes,
-    wamidsProcessados,
     marcarWamidProcessado,
     statusProcessados,
     marcarStatusProcessado,
+    wamidsProcessados,
     salvarMensagem,
     getConfigCanal,
     responderComIA,
@@ -18,7 +19,12 @@ module.exports = function carregar_webhook(ctx) {
     enviarBotoesWaba,
     executarFluxo,
     criarSessaoWaba,
-    formatarErroMetaWaba
+    mapearStatusMeta,
+    normalizarMotivoRejeicaoMeta,
+    transcreverAudio,
+    obterApiKeyTranscricao,
+    verificarBloqueioManualBot,
+    criarErroBotBloqueado
   } = ctx;
 
 app.get("/webhook/meta", (req, res) => {
@@ -57,8 +63,8 @@ app.post("/webhook/meta", async (req, res) => {
             const patchTemplate = { ultima_sincronizacao: agora, updated_at: agora };
 
             if (change.field === "message_template_status_update" && value?.event) {
-              patchTemplate.status = ctx.mapearStatusMeta(value.event);
-              patchTemplate.motivo_rejeicao = ctx.normalizarMotivoRejeicaoMeta(value.reason || value.rejected_reason);
+              patchTemplate.status = mapearStatusMeta(value.event);
+              patchTemplate.motivo_rejeicao = normalizarMotivoRejeicaoMeta(value.reason || value.rejected_reason);
               if (patchTemplate.status === "aprovado") patchTemplate.aprovado_em = agora;
             }
 
@@ -190,6 +196,7 @@ app.post("/webhook/meta", async (req, res) => {
           const nomeContato = contato?.profile?.name || `+${numeroRaw}`;
 
           let texto = null;
+          let textoParaAutomacao = null;
 
           if (msg.type === "text") {
             texto = msg.text?.body;
@@ -267,6 +274,19 @@ app.post("/webhook/meta", async (req, res) => {
               const filepath = path.join(AUDIOS_DIR, filename);
               fs.writeFileSync(filepath, buffer);
 
+              // Audio WABA e transcrito antes de chegar ao Fluxo por IA.
+              if ((msg.type === "audio" || msg.type === "voice") && typeof transcreverAudio === "function") {
+                const configAudio = await getConfigCanal(canalId);
+                const openaiKey = await obterApiKeyTranscricao(configAudio || { canalId, workspaceId, fluxoId: canal.fluxo_id });
+                const transcricao = await transcreverAudio(filepath, openaiKey);
+                if (transcricao) {
+                  textoParaAutomacao = transcricao;
+                  console.log("[WABA Audio] Transcricao para automacao: " + transcricao.substring(0, 100));
+                } else {
+                  console.warn("[WABA Audio] Audio salvo, mas nao foi possivel transcrever");
+                }
+              }
+
               // 5) Define prefixo + legenda (caption pra image/video/document)
               const prefixo = (msg.type === "image" || msg.type === "sticker") ? "img"
                              : msg.type === "video" ? "video"
@@ -274,6 +294,7 @@ app.post("/webhook/meta", async (req, res) => {
                              : "file"; // document
               const legenda = mediaObj.caption || "";
               texto = legenda ? `[${prefixo}:${filename}]\n${legenda}` : `[${prefixo}:${filename}]`;
+              if (textoParaAutomacao) texto += "\n📝 " + textoParaAutomacao;
 
               const tamanhoKB = (buffer.length / 1024).toFixed(1);
               console.log(`📎 [WABA Canal:${canalId}] ${msg.type} de ${nomeContato}: ${filename} (${tamanhoKB}KB)${legenda ? ` legenda="${legenda.substring(0,40)}"` : ""}`);
@@ -291,53 +312,79 @@ app.post("/webhook/meta", async (req, res) => {
           console.log(`📩 [Canal:${canalId}/WABA] ${nomeContato}: ${texto.substring(0, 60)}`);
           const __resBloqWaba = await salvarMensagem(workspaceId, canalId, canal.fila || "Fila Principal", numeroRaw, texto, "cliente", nomeContato, wamid);
           if (__resBloqWaba && __resBloqWaba.bloqueado) { console.log(`🔒 [WABA Canal:${canalId}] ${numeroRaw} bloqueado — automação parada`); continue; }
+          if (__resBloqWaba && __resBloqWaba.duplicada) { console.log(`⏭️ [WABA Canal:${canalId}] ${numeroRaw} mensagem duplicada (wamid=${wamid}) — ignorando reentrega`); continue; }
 
           const configAtual = await getConfigCanal(canalId);
           const modo = configAtual?.modo || "nenhum";
+          const fluxoPendente = typeof ctx.buscarSessaoFluxo === "function" ? await ctx.buscarSessaoFluxo(workspaceId, canalId, numeroRaw) : null;
+
+          const bloqueioManual = await verificarBloqueioManualBot(workspaceId, canalId, numeroRaw);
+          if (bloqueioManual.bloqueado) {
+            console.log(`[Parar BOT] WABA bloqueado: canal=${canalId} numero=${numeroRaw}`);
+            continue;
+          }
 
           if (configAtual?.pararSeAtendente) {
+            const numerosAtendimento = typeof ctx.variantesNumeroCliente === "function"
+              ? ctx.variantesNumeroCliente(numeroRaw)
+              : [numeroRaw];
             const { data: at } = await supabase.from("atendimentos")
-              .select("atendente, status, bloqueado_fluxo, bloqueado_ia, bloqueado_typebot")
-              .eq("numero", numeroRaw).eq("workspace_id", workspaceId).eq("canal_id", canalId)
+              .select("id, atendente, status")
+              .eq("workspace_id", workspaceId)
+              .eq("canal_id", canalId)
+              .in("numero", numerosAtendimento)
+              .in("status", ["pendente", "aberto", "em_atendimento"])
               .order("created_at", { ascending: false }).limit(1).maybeSingle();
 
-            if (at) {
-              if (at.status === "resolvido") { console.log(`✅ [WABA] Resolvido — parado`); continue; }
-              if (at.atendente === "Humano") { console.log(`👤 [WABA] Humano assumiu — parado`); continue; }
-              if (at.bloqueado_fluxo && modo === "fluxo") { console.log(`🚫 [WABA] Fluxo bloqueado`); continue; }
-              if (at.bloqueado_ia && modo === "ia") { console.log(`🚫 [WABA] IA bloqueada`); continue; }
-              // 🆕 Typebot tb tem bloqueio
-              if (at.bloqueado_typebot && modo === "typebot") { console.log(`🚫 [WABA] Typebot bloqueado`); continue; }
-              if (at.atendente && at.atendente !== "BOT") {
-                console.log(`🤝 [WABA] Canal ${canalId}: bot respondendo em paralelo (atendente=${at.atendente})`);
-              }
+            if (at?.atendente === "Humano") {
+              console.log(`[WABA] Humano assumiu - automacao parada`);
+              continue;
+            }
+            if (at?.atendente && at.atendente !== "BOT") {
+              console.log(`[WABA] Canal ${canalId}: bot em paralelo com atendente ${at.atendente}`);
             }
           }
 
-          // 🆕 IA/fluxo roda pra texto puro E pra cliques de botão interativo (input_botao em WABA).
-          // Mídia (image/audio/etc) continua não virando input pro LLM/fluxo.
-          if (msg.type !== "text" && msg.type !== "interactive" && msg.type !== "button") continue;
+          // A midia so entra no Fluxo por IA quando a extensao isolada estiver ativa.
+          const midiaPendenteFluxoIA = Boolean(
+            fluxoPendente?.aguardando_input
+            && fluxoPendente?.tipo_input_aguardado === "fluxo_ia"
+            && /^\[(?:img|file):[^\]\r\n]+\]/i.test(String(texto || ""))
+          );
+          if (msg.type !== "text" && msg.type !== "interactive" && msg.type !== "button" && !textoParaAutomacao && !midiaPendenteFluxoIA) continue;
+          const entradaAutomacao = textoParaAutomacao || texto;
 
-          const fnEnviar = async (resposta) => { await enviarMensagemWaba(configAtual, numeroRaw, resposta); await salvarMensagem(workspaceId, canalId, canal.fila || "Fila Principal", numeroRaw, resposta, "bot", nomeContato); };
+          const garantirBotAtivo = async () => {
+            const controle = await verificarBloqueioManualBot(workspaceId, canalId, numeroRaw);
+            if (controle.bloqueado) throw criarErroBotBloqueado(workspaceId, canalId, numeroRaw);
+          };
+          const fnEnviar = async (resposta) => {
+            await garantirBotAtivo();
+            await enviarMensagemWaba(configAtual, numeroRaw, resposta);
+            await salvarMensagem(workspaceId, canalId, canal.fila || "Fila Principal", numeroRaw, resposta, "bot", nomeContato);
+          };
           // 🆕 v20: envio de botões interativos (só WABA). O fluxo usa isso quando o bloco
           // input_botao está em modo "interativo"; em Web esse fn não existe → cai pra numerado.
           const fnEnviarBotoes = async (textoBtn, botoes) => {
+            await garantirBotAtivo();
             await enviarBotoesWaba(configAtual, numeroRaw, textoBtn, botoes);
             const resumo = `${textoBtn}\n[botões: ${botoes.join(" | ")}]`;
             await salvarMensagem(workspaceId, canalId, canal.fila || "Fila Principal", numeroRaw, resumo, "bot", nomeContato);
           };
-          if (modo === "fluxo") await executarFluxo(workspaceId, canalId, numeroRaw, texto, fnEnviar, configAtual.fluxoId, { canalTipo: "waba", fnEnviarBotoes });
+
+          if (fluxoPendente?.aguardando_input) await ctx.executarFluxo(workspaceId, canalId, numeroRaw, entradaAutomacao, fnEnviar, fluxoPendente.fluxo_id, { canalTipo: "waba", fnEnviarBotoes });
+          else if (modo === "fluxo") await ctx.executarFluxo(workspaceId, canalId, numeroRaw, entradaAutomacao, fnEnviar, configAtual.fluxoId, { canalTipo: "waba", fnEnviarBotoes });
           else if (modo === "ia" && configAtual.apiKey) {
             if (!sessoes[canalId]) criarSessaoWaba(configAtual);
             sessoes[canalId].configIA = configAtual;
-            const resposta = await responderComIA(sessoes[canalId], numeroRaw, texto, workspaceId, canalId);
+            const resposta = await responderComIA(sessoes[canalId], numeroRaw, entradaAutomacao, workspaceId, canalId);
             if (resposta) await fnEnviar(resposta);
           }
           // 🆕 TYPEBOT — recebe lista de mensagens, envia uma a uma pelo WhatsApp WABA
           else if (modo === "typebot" && configAtual.typebot_url) {
             if (!sessoes[canalId]) criarSessaoWaba(configAtual);
             sessoes[canalId].configIA = configAtual;
-            const respostas = await responderComTypebot(sessoes[canalId], workspaceId, canalId, numeroRaw, texto);
+            const respostas = await responderComTypebot(sessoes[canalId], workspaceId, canalId, numeroRaw, entradaAutomacao);
             for (const r of respostas) {
               if (r) await fnEnviar(r);
             }
@@ -345,8 +392,13 @@ app.post("/webhook/meta", async (req, res) => {
         }
       }
     }
-  } catch (error) { console.error("Erro webhook Meta:", error.message); }
+  } catch (error) {
+    if (error?.code === "BOT_BLOQUEADO") {
+      console.log(`[Parar BOT] envio WABA cancelado: ${error.message}`);
+      return;
+    }
+    console.error("Erro webhook Meta:", error.message);
+  }
 });
-
   return ctx;
 };

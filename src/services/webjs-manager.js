@@ -1,35 +1,161 @@
-module.exports = function carregar_sessoes(ctx) {
+module.exports = function carregar_webjs_manager(ctx) {
   let {
+    sessoes,
     Client,
     LocalAuth,
     qrcode,
     fs,
     path,
+    crypto,
     AUDIOS_DIR,
     supabase,
-    sessoes,
     ultimaMensagemAoVivoPorCanal,
     CHROMIUM_PATH,
-    transcreverAudio,
     formatarNumero,
     normalizarNumero,
     numeroValido,
     sessaoWebjsSalva,
-    atualizarStatusCanal,
-    autoReconnectUltimaTentativa,
+    transcreverAudio,
+    obterApiKeyTranscricao,
     salvarMensagem,
     getConfigCanal,
     responderComIA,
     responderComTypebot,
     enviarRespostaWebjs,
-    executarFluxo
+    executarFluxo,
+    verificarBloqueioManualBot,
+    criarErroBotBloqueado
   } = ctx;
+
+function descreverErroMidia(err) {
+  if (!err) return "erro desconhecido";
+  const partes = [
+    err.message,
+    err.name,
+    err.code ? `code=${err.code}` : null,
+    err.status ? `status=${err.status}` : null
+  ].filter(Boolean).map(String);
+  if (partes.length) return [...new Set(partes)].join(" | ");
+  try { return JSON.stringify(err); } catch { return String(err); }
+}
+
+function bufferDeMediaKey(valor) {
+  if (Buffer.isBuffer(valor)) return valor;
+  if (typeof valor === "string") return Buffer.from(valor, "base64");
+  if (Array.isArray(valor)) return Buffer.from(valor);
+  if (valor?.data && Array.isArray(valor.data)) return Buffer.from(valor.data);
+  if (valor instanceof Uint8Array) return Buffer.from(valor);
+  return null;
+}
+
+function infoHkdfPorTipo(tipo) {
+  if (tipo === "image" || tipo === "sticker") return "WhatsApp Image Keys";
+  if (tipo === "video") return "WhatsApp Video Keys";
+  if (tipo === "audio" || tipo === "ptt") return "WhatsApp Audio Keys";
+  if (tipo === "document") return "WhatsApp Document Keys";
+  return "WhatsApp Document Keys";
+}
+
+async function baixarMediaDireto(msg) {
+  const raw = msg.rawData || msg._data || {};
+  const mediaKey = bufferDeMediaKey(raw.mediaKey);
+  const directPath = raw.directPath || raw.direct_path || "";
+  const urlCompleta = raw.deprecatedMms3Url || raw.clientUrl || raw.url
+    || (directPath ? (directPath.startsWith("http") ? directPath : `https://mmg.whatsapp.net${directPath}`) : "");
+
+  if (!mediaKey || mediaKey.length !== 32) {
+    throw new Error(`mediaKey ausente/inválida (len=${mediaKey?.length || 0})`);
+  }
+  if (!urlCompleta) throw new Error("directPath/URL da mídia ausente");
+
+  const resposta = await fetch(urlCompleta, {
+    redirect: "follow",
+    headers: { "User-Agent": "Mozilla/5.0" }
+  });
+  if (!resposta.ok) throw new Error(`CDN respondeu HTTP ${resposta.status}`);
+
+  const criptografadoComMac = Buffer.from(await resposta.arrayBuffer());
+  if (criptografadoComMac.length <= 10) {
+    throw new Error(`CDN retornou apenas ${criptografadoComMac.length} bytes`);
+  }
+
+  const expandida = Buffer.from(crypto.hkdfSync(
+    "sha256",
+    mediaKey,
+    Buffer.alloc(32),
+    Buffer.from(infoHkdfPorTipo(msg.type), "utf8"),
+    112
+  ));
+  const iv = expandida.subarray(0, 16);
+  const cipherKey = expandida.subarray(16, 48);
+  const macKey = expandida.subarray(48, 80);
+  const ciphertext = criptografadoComMac.subarray(0, -10);
+  const macRecebido = criptografadoComMac.subarray(-10);
+  const macCalculado = crypto.createHmac("sha256", macKey)
+    .update(Buffer.concat([iv, ciphertext]))
+    .digest()
+    .subarray(0, 10);
+
+  if (!crypto.timingSafeEqual(macRecebido, macCalculado)) {
+    throw new Error("MAC da mídia inválido");
+  }
+
+  const decipher = crypto.createDecipheriv("aes-256-cbc", cipherKey, iv);
+  const descriptografado = Buffer.concat([
+    decipher.update(ciphertext),
+    decipher.final()
+  ]);
+
+  return {
+    data: descriptografado.toString("base64"),
+    mimetype: raw.mimetype || "application/octet-stream",
+    filename: raw.filename || null,
+    filesize: descriptografado.length
+  };
+}
+
+async function baixarMediaComRetry(msg, tentativas = 3) {
+  let ultimoErro = null;
+  for (let tentativa = 1; tentativa <= tentativas; tentativa++) {
+    try {
+      const media = await msg.downloadMedia();
+      if (media?.data) return media;
+      ultimoErro = new Error("WhatsApp retornou mídia vazia");
+    } catch (err) {
+      ultimoErro = err;
+    }
+    if (tentativa < tentativas) {
+      await new Promise(resolve => setTimeout(resolve, tentativa * 1500));
+      try { await msg.reload(); } catch {}
+    }
+  }
+  try {
+    const mediaDireta = await baixarMediaDireto(msg);
+    console.log(`✅ [Mídia fallback] ${msg.type} baixada e descriptografada diretamente (${mediaDireta.filesize} bytes)`);
+    return mediaDireta;
+  } catch (erroDireto) {
+    throw new Error(
+      `biblioteca=${descreverErroMidia(ultimoErro)} | fallbackDireto=${descreverErroMidia(erroDireto)}`
+    );
+  }
+}
 
 function criarSessaoWebjs(config) {
   const canalId = config.canalId;
   const workspaceId = config.workspaceId;
 
-  if (sessoes[canalId]?.client) { try { sessoes[canalId].client.destroy(); } catch (e) {} }
+  const sessaoAnterior = sessoes[canalId];
+  const statusReutilizavel = ["inicializando", "aguardando_qr", "conectado"].includes(sessaoAnterior?.status);
+  if (sessaoAnterior?.tipo === "webjs" && sessaoAnterior.client && !sessaoAnterior.substituida && statusReutilizavel) {
+    sessaoAnterior.configIA = { ...(sessaoAnterior.configIA || {}), ...config };
+    console.log(`♻️ Canal ${canalId}: sessão WebJS já ${sessaoAnterior.status}; reutilizando a mesma instância`);
+    return sessaoAnterior;
+  }
+
+  if (sessaoAnterior) sessaoAnterior.substituida = true;
+  const encerramentoAnterior = sessaoAnterior?.client
+    ? Promise.resolve().then(() => sessaoAnterior.client.destroy()).catch(() => undefined)
+    : Promise.resolve();
 
   sessoes[canalId] = {
     canalId,
@@ -39,6 +165,7 @@ function criarSessaoWebjs(config) {
     client: null,
     status: "inicializando",
     qrCode: null,
+    erroInicializacao: null,
     numeroConectado: null,
     configIA: { ...config },
     conversas: {},
@@ -56,11 +183,29 @@ function criarSessaoWebjs(config) {
     webVersionCache: { type: "none" }
   });
 
-  client.on("qr", async (qr) => { try { sessao.qrCode = await qrcode.toDataURL(qr); sessao.status = "aguardando_qr"; console.log(`📱 QR gerado para canal ${canalId} (${config.nome})`); } catch (e) {} });
-  client.on("authenticated", () => { console.log(`🔐 Canal ${canalId} autenticado!`); });
+  // O whatsapp-web.js pode disparar inject() por duas navegacoes quase simultaneas.
+  // Serializar impede a corrida check/expose que duplica onQRChangedEvent.
+  if (typeof client.inject === "function") {
+    const injectOriginal = client.inject.bind(client);
+    let filaInject = Promise.resolve();
+    client.inject = (...args) => {
+      const tarefa = filaInject.catch(() => undefined).then(() => injectOriginal(...args));
+      filaInject = tarefa;
+      return tarefa;
+    };
+  }
+
+  const clienteAindaAtual = () =>
+    !sessao.substituida &&
+    sessoes[canalId] === sessao &&
+    sessoes[canalId]?.client === client;
+
+  client.on("qr", async (qr) => { if (!clienteAindaAtual()) return; try { sessao.qrCode = await qrcode.toDataURL(qr); sessao.erroInicializacao = null; sessao.status = "aguardando_qr"; console.log(`📱 QR gerado para canal ${canalId} (${config.nome})`); } catch (e) {} });
+  client.on("authenticated", () => { if (!clienteAindaAtual()) return; console.log(`🔐 Canal ${canalId} autenticado!`); });
 
   client.on("ready", async () => {
-    sessao.status = "conectado"; sessao.qrCode = null;
+    if (!clienteAindaAtual()) return;
+    sessao.status = "conectado"; sessao.qrCode = null; sessao.erroInicializacao = null;
     let tentativas = 0;
     while (!client.info?.wid?.user && tentativas < 17) {
       await new Promise(r => setTimeout(r, 300));
@@ -71,28 +216,38 @@ function criarSessaoWebjs(config) {
       sessao.numeroConectado = numeroReal ? `+${numeroReal}` : "Conectado";
       if (!numeroReal) console.warn(`⚠️ Canal ${canalId}: client.info.wid.user não disponível após 5s — gravando fallback`);
     } catch (e) { sessao.numeroConectado = "Conectado"; }
+    if (!clienteAindaAtual()) return;
     const configNova = await getConfigCanal(canalId); if (configNova) sessao.configIA = configNova;
+    if (!clienteAindaAtual()) return;
     console.log(`✅ Canal ${canalId} (${config.nome}) conectado! Número: ${sessao.numeroConectado} | Modo: ${sessao.configIA.modo}`);
-    await atualizarStatusCanal(canalId, "conectado", sessao.numeroConectado);
+    await ctx.atualizarStatusCanal(canalId, "conectado", sessao.numeroConectado);
   });
 
   client.on("auth_failure", async () => {
+    if (!clienteAindaAtual()) {
+      console.log(`Evento auth_failure ignorado para instância antiga do canal ${canalId}`);
+      return;
+    }
     sessao.status = "desconectado"; sessao.qrCode = null; sessao.numeroConectado = null;
-    autoReconnectUltimaTentativa[canalId] = Date.now();
+    ctx.autoReconnectUltimaTentativa[canalId] = Date.now();
     console.log(`❌ Falha auth canal ${canalId} — pausando auto-reconexão por 5min para evitar loop`);
-    await atualizarStatusCanal(canalId, "desconectado", "");
+    await ctx.atualizarStatusCanal(canalId, "desconectado", "");
   });
 
   client.on("disconnected", async (reason) => {
+    if (!clienteAindaAtual()) {
+      console.log(`Evento disconnected ignorado para instância antiga do canal ${canalId}: ${reason || "UNKNOWN"}`);
+      return;
+    }
     const motivo = String(reason || "UNKNOWN").toUpperCase();
     const motivosTerminais = ["LOGOUT", "CONFLICT", "UNPAIRED", "BANNED", "UNLAUNCHED"];
     const ehTerminal = motivosTerminais.some(m => motivo.includes(m));
     sessao.status = "desconectado"; sessao.qrCode = null; sessao.numeroConectado = null;
     console.log(`❌ Canal ${canalId} desconectado! Motivo: ${reason} ${ehTerminal ? "(TERMINAL — destruindo)" : "(TRANSIENTE — aguardando reconexão automática)"}`);
-    await atualizarStatusCanal(canalId, "desconectado", "");
+    await ctx.atualizarStatusCanal(canalId, "desconectado", "");
     if (ehTerminal) {
       try { await client.destroy(); } catch (e) {}
-      autoReconnectUltimaTentativa[canalId] = Date.now();
+      ctx.autoReconnectUltimaTentativa[canalId] = Date.now();
     } else if (sessaoWebjsSalva(canalId)) {
       setTimeout(() => {
         ctx.reconectarCanalSilencioso(canalId, `evento disconnected transitório: ${reason || "UNKNOWN"}`).catch(() => {});
@@ -101,6 +256,20 @@ function criarSessaoWebjs(config) {
   });
 
   client.on("message", async (msg) => {
+    if (!clienteAindaAtual()) return;
+
+    // SEGURANÇA MULTI-TENANT: o WhatsApp usado para higienizar listas não é
+    // um canal de atendimento. Mensagens recebidas por essa conta jamais
+    // podem criar lead, salvar mídia, executar fluxo ou responder ao contato.
+    // A decisão usa o marcador persistido no banco, nunca o nome do canal.
+    const canalSomenteValidacao =
+      sessao.configIA?.somenteValidacaoNumeros === true ||
+      (Array.isArray(sessao.configIA?.modulos) && sessao.configIA.modulos.includes("validacao_numeros"));
+    if (canalSomenteValidacao) {
+      console.log(`[Validação de números] Canal ${canalId}: mensagem recebida ignorada (canal exclusivo de consulta)`);
+      return;
+    }
+
     if (!numeroValido(msg.from) || msg.fromMe) return;
     ultimaMensagemAoVivoPorCanal.set(Number(canalId), Date.now());
     const numeroRaw = msg.from;
@@ -246,7 +415,7 @@ function criarSessaoWebjs(config) {
     //   - Sem mídia E sem texto → ignora (msg vazia/inválida do WhatsApp)
     if (msg.hasMedia && (msg.type === "ptt" || msg.type === "audio")) {
       try {
-        const media = await msg.downloadMedia();
+        const media = await baixarMediaComRetry(msg);
         if (media && media.data) {
           const mimetype = (media.mimetype || "audio/ogg").toLowerCase();
           const ext = mimetype.includes("mpeg") ? "mp3" : mimetype.includes("wav") ? "wav" : mimetype.includes("mp4") ? "m4a" : "ogg";
@@ -256,9 +425,7 @@ function criarSessaoWebjs(config) {
 
           // 🆕 TRANSCRIÇÃO AUTOMÁTICA — converte áudio em texto pra fluxo/IA processar.
           // Usa a apiKey do canal (configIA.apiKey) se for OpenAI/GPT, senão a key global do .env.
-          const openaiKey = (sessao.configIA?.ia === "gpt" && sessao.configIA?.apiKey)
-            ? sessao.configIA.apiKey
-            : (process.env.OPENAI_API_KEY || "");
+          const openaiKey = await obterApiKeyTranscricao({ ...(sessao.configIA || {}), workspaceId: sessao.workspaceId });
           const audioTranscricao = await transcreverAudio(filepath, openaiKey);
           if (audioTranscricao) {
             // Formato combinado: [audio:filename]\n📝 transcrição
@@ -270,11 +437,11 @@ function criarSessaoWebjs(config) {
             console.log(`🎤 [Canal:${canalId}] Áudio de ${nomeContato}: ${filename} (sem transcrição)`);
           }
         } else { return; }
-      } catch (err) { console.error(`❌ [Canal:${canalId}] Erro áudio:`, err.message); return; }
+      } catch (err) { console.error(`❌ [Canal:${canalId}] Erro áudio:`, descreverErroMidia(err)); return; }
     } else if (msg.hasMedia && (msg.type === "image" || msg.type === "video" || msg.type === "document" || msg.type === "sticker")) {
       // 🆕 Mídia visual/documento — baixa e salva pra renderizar no front
       try {
-        const media = await msg.downloadMedia();
+        const media = await baixarMediaComRetry(msg);
         if (media && media.data) {
           const mimetype = (media.mimetype || "application/octet-stream").toLowerCase();
 
@@ -323,7 +490,7 @@ function criarSessaoWebjs(config) {
           return;
         }
       } catch (err) {
-        console.error(`❌ [Canal:${canalId}] Erro ao baixar ${msg.type}:`, err.message);
+        console.error(`❌ [Canal:${canalId}] Erro ao baixar ${msg.type}:`, descreverErroMidia(err));
         return;
       }
     } else if (!texto) return;
@@ -341,54 +508,55 @@ function criarSessaoWebjs(config) {
       ctx.idRecuperadoWebjs(canalId, msg)
     );
     if (__resBloq && __resBloq.bloqueado) { console.log(`🔒 [Canal:${canalId}] ${numeroReal} bloqueado — automação parada`); return; }
+    if (__resBloq && __resBloq.duplicada) { console.log(`⏭️ [Canal:${canalId}] ${numeroReal} mensagem duplicada — ignorando reentrega`); return; }
+
+    const bloqueioManual = await verificarBloqueioManualBot(workspaceId, canalId, numeroReal);
+    if (bloqueioManual.bloqueado) {
+      console.log(`[Parar BOT] WebJS bloqueado: canal=${canalId} numero=${numeroReal}`);
+      return;
+    }
 
     if (sessao.configIA.pararSeAtendente) {
+      const numerosAtendimento = typeof ctx.variantesNumeroCliente === "function"
+        ? ctx.variantesNumeroCliente(numeroReal)
+        : [numeroReal];
       const { data: at } = await supabase.from("atendimentos")
-        .select("atendente, status, bloqueado_fluxo, bloqueado_ia, bloqueado_typebot")
-        .eq("numero", numeroReal).eq("workspace_id", workspaceId).eq("canal_id", canalId)
+        .select("id, atendente, status")
+        .eq("workspace_id", workspaceId)
+        .eq("canal_id", canalId)
+        .in("numero", numerosAtendimento)
         .in("status", ["pendente", "aberto", "em_atendimento"])
         .order("created_at", { ascending: false }).limit(1).maybeSingle();
 
       const modoAtual = sessao.configIA.modo || "nenhum";
-
-      // 🆕 Cliente pode digitar /reiniciar pra começar de novo (desbloqueia bot)
       const textoLower = String(texto).toLowerCase().trim();
       if (textoLower === "/reiniciar" || textoLower === "/menu" || textoLower === "reiniciar atendimento") {
-        console.log(`🔄 [Canal:${canalId}] Cliente ${numeroReal} pediu /reiniciar — desbloqueando bot e limpando histórico IA`);
+        liberarBotParado(workspaceId, canalId, numeroReal);
         if (at) {
           await supabase.from("atendimentos").update({
-            bloqueado_ia: false, bloqueado_fluxo: false, bloqueado_typebot: false,
+            atendente: "BOT",
+            bloqueado_ia: false,
+            bloqueado_fluxo: false,
+            bloqueado_typebot: false,
+            bloqueado_ate: null,
           }).eq("id", at.id);
         }
-        // Limpa histórico IA pra começar do zero
         if (modoAtual === "ia") {
           await supabase.from("ia_historico").delete()
-            .eq("workspace_id", workspaceId).eq("canal_id", canalId).eq("numero", numeroReal);
+            .eq("workspace_id", workspaceId).eq("canal_id", canalId).in("numero", numerosAtendimento);
         }
-        // Limpa sessão fluxo
-        if (modoAtual === "fluxo") {
-          await supabase.from("fluxo_sessoes").update({ status: "finalizado" })
-            .eq("workspace_id", workspaceId).eq("numero", numeroReal).eq("status", "ativo");
+        if (modoAtual === "fluxo" && typeof ctx.finalizarSessaoFluxo === "function") {
+          await ctx.finalizarSessaoFluxo(workspaceId, numeroReal, canalId);
         }
-        // Continua o fluxo normal pra responder a próxima mensagem do início
-      }
-
-      if (at) {
-        if (at.status === "resolvido") { console.log(`✅ Canal ${canalId}: atendimento resolvido — automação parada`); return; }
-        if (at.atendente === "Humano") { console.log(`👤 Canal ${canalId}: assumido por Humano — automação parada`); return; }
-        if (at.bloqueado_fluxo && modoAtual === "fluxo") { console.log(`🚫 Canal ${canalId}: fluxo bloqueado pelo atendente`); return; }
-        if (at.bloqueado_ia && modoAtual === "ia") { console.log(`🚫 Canal ${canalId}: IA bloqueada pelo atendente`); return; }
-        // 🆕 Typebot tb tem bloqueio (atendente clicou "parar bot")
-        if (at.bloqueado_typebot && modoAtual === "typebot") { console.log(`🚫 Canal ${canalId}: Typebot bloqueado pelo atendente`); return; }
-        if (at.atendente && at.atendente !== "BOT") {
-          console.log(`🤝 Canal ${canalId}: bot respondendo em paralelo (atendente=${at.atendente} aguarda pra assumir)`);
-        }
+      } else if (at?.atendente === "Humano") {
+        console.log(`[Canal:${canalId}] Humano assumiu - automacao parada`);
+        return;
+      } else if (at?.atendente && at.atendente !== "BOT") {
+        console.log(`[Canal:${canalId}] bot em paralelo com atendente ${at.atendente}`);
       }
     }
 
-    // 🆕 ÁUDIO TRANSCRITO — se tiver transcrição, passa o TEXTO pro fluxo/IA/typebot.
-    // Se não tem (Whisper falhou, sem key, ou áudio muito curto), volta ao comportamento
-    // antigo: parar a automação (atendente humano vê o player e responde manualmente).
+    // Audio transcrito segue como texto para o motor.
     let textoParaBot = texto;
     if (texto.startsWith("[audio:")) {
       const match = texto.match(/\[audio:[^\]]+\]\n📝 (.+)$/s);
@@ -401,134 +569,58 @@ function criarSessaoWebjs(config) {
       }
     }
 
-    const fnEnviar = async (resposta) => { const enviado = await enviarRespostaWebjs(client, msg, resposta, numeroReal); if (enviado) await salvarMensagem(workspaceId, canalId, sessao.configIA.fila, numeroReal, resposta, "bot", nomeContato); };
+    const garantirBotAtivo = async () => {
+      const controle = await verificarBloqueioManualBot(workspaceId, canalId, numeroReal);
+      if (controle.bloqueado) throw criarErroBotBloqueado(workspaceId, canalId, numeroReal);
+    };
+    const fnEnviar = async (resposta) => {
+      await garantirBotAtivo();
+      const enviado = await enviarRespostaWebjs(client, msg, resposta, numeroReal);
+      if (enviado) await salvarMensagem(workspaceId, canalId, sessao.configIA.fila, numeroReal, resposta, "bot", nomeContato);
+    };
     const modo = sessao.configIA.modo || "nenhum";
     console.log(`⚙️ [Canal:${canalId}] Modo: ${modo} | IA: ${sessao.configIA.ia} | ApiKey: ${sessao.configIA.apiKey ? "✅" : "❌"}`);
-    if (modo === "fluxo") await executarFluxo(workspaceId, canalId, numeroReal, textoParaBot, fnEnviar, sessao.configIA.fluxoId, { canalTipo: "webjs" });
-    else if (modo === "ia" && sessao.configIA.apiKey) { const resposta = await responderComIA(sessao, numeroReal, textoParaBot, workspaceId, canalId); if (resposta) await fnEnviar(resposta); }
-    // 🆕 TYPEBOT — recebe lista de mensagens, envia uma a uma pelo WhatsApp
-    else if (modo === "typebot" && sessao.configIA.typebot_url) {
-      const respostas = await responderComTypebot(sessao, workspaceId, canalId, numeroReal, textoParaBot);
-      for (const r of respostas) {
-        if (r) await fnEnviar(r);
+    const fluxoPendente = typeof ctx.buscarSessaoFluxo === "function" ? await ctx.buscarSessaoFluxo(workspaceId, canalId, numeroReal) : null;
+    try {
+      if (fluxoPendente?.aguardando_input) await ctx.executarFluxo(workspaceId, canalId, numeroReal, textoParaBot, fnEnviar, fluxoPendente.fluxo_id, { canalTipo: "webjs" });
+      else if (modo === "fluxo") await ctx.executarFluxo(workspaceId, canalId, numeroReal, textoParaBot, fnEnviar, sessao.configIA.fluxoId, { canalTipo: "webjs" });
+      else if (modo === "ia" && sessao.configIA.apiKey) { const resposta = await responderComIA(sessao, numeroReal, textoParaBot, workspaceId, canalId); if (resposta) await fnEnviar(resposta); }
+      // 🆕 TYPEBOT — recebe lista de mensagens, envia uma a uma pelo WhatsApp
+      else if (modo === "typebot" && sessao.configIA.typebot_url) {
+        const respostas = await responderComTypebot(sessao, workspaceId, canalId, numeroReal, textoParaBot);
+        for (const r of respostas) {
+          if (r) await fnEnviar(r);
+        }
       }
+    } catch (error) {
+      if (error?.code === "BOT_BLOQUEADO") {
+        console.log(`[Parar BOT] envio WebJS cancelado: ${error.message}`);
+        return;
+      }
+      throw error;
     }
   });
 
   sessao.client = client;
-  client.initialize().catch(async e => { sessao.status = "desconectado"; console.error(`Erro init canal ${canalId}:`, e.message); await atualizarStatusCanal(canalId, "desconectado", ""); });
+  sessao.inicializacaoPromise = (async () => {
+    await encerramentoAnterior;
+    if (sessaoAnterior?.client) await new Promise(resolve => setTimeout(resolve, 350));
+    if (!clienteAindaAtual()) return;
+    await client.initialize();
+  })().catch(async e => {
+    if (!clienteAindaAtual()) return;
+    sessao.status = "desconectado";
+    sessao.erroInicializacao = e.message || String(e);
+    console.error(`Erro init canal ${canalId}:`, e.message);
+    await ctx.atualizarStatusCanal(canalId, "desconectado", "");
+  });
   return sessao;
 }
 
 // ─── CRIAÇÃO DE SESSÃO WABA ───────────────────────────────────────────────────
 
-function criarSessaoWaba(config) {
-  const canalId = config.canalId;
-  sessoes[canalId] = {
-    canalId,
-    workspaceId: config.workspaceId,
-    tipo: "waba",
-    nome: config.nome,
-    client: null,
-    status: "conectado",
-    qrCode: null,
-    numeroConectado: config.numero,
-    configIA: { ...config },
-    conversas: {},
-    assumidos: new Set()
-  };
-  console.log(`🔗 Canal WABA ${canalId} (${config.nome}) carregado`);
-  return sessoes[canalId];
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// 🔒 HELPERS DE VALIDAÇÃO MULTI-TENANT
-// ═══════════════════════════════════════════════════════════════════════
-// Cada helper verifica se o recurso (canal, template, conexão VOIP, disparo,
-// ligação) pertence ao workspaceId enviado pelo frontend. Se não bater, retorna
-// erro pra rota sem permitir o update/delete/leak.
-//
-// Antes desses helpers, vários endpoints aceitavam só o id do recurso e operavam
-// sem confirmar workspace — atacante via DevTools podia mexer em recursos
-// alheios passando IDs descobertos. Agora cada operação é verificada.
-// ═══════════════════════════════════════════════════════════════════════
-
-async function validarCanalDoWorkspace(canalId, workspaceId) {
-  if (!canalId || !workspaceId) return { ok: false, motivo: "canalId e workspaceId obrigatórios" };
-  try {
-    const { data } = await supabase.from("conexoes").select("id, workspace_id").eq("id", canalId).maybeSingle();
-    if (!data) return { ok: false, motivo: "canal não encontrado" };
-    if (String(data.workspace_id) !== String(workspaceId)) {
-      console.warn(`🚨 [SEGURANÇA] Tentativa de acesso a canal ${canalId} (ws ${data.workspace_id}) por ${workspaceId} — bloqueado`);
-      return { ok: false, motivo: "canal não pertence a este workspace" };
-    }
-    return { ok: true };
-  } catch (e) { return { ok: false, motivo: "erro validando canal: " + e.message }; }
-}
-
-async function validarTemplateDoWorkspace(templateId, workspaceId) {
-  if (!templateId || !workspaceId) return { ok: false, motivo: "templateId e workspaceId obrigatórios" };
-  try {
-    const { data } = await supabase.from("templates_waba").select("id, workspace_id, canal_id, meta_template_name, meta_template_id, idioma, waba_id").eq("id", templateId).maybeSingle();
-    if (!data) return { ok: false, motivo: "template não encontrado" };
-    if (String(data.workspace_id) !== String(workspaceId)) {
-      console.warn(`🚨 [SEGURANÇA] Tentativa de acesso a template ${templateId} (ws ${data.workspace_id}) por ${workspaceId} — bloqueado`);
-      return { ok: false, motivo: "template não pertence a este workspace" };
-    }
-    return { ok: true, template: data };
-  } catch (e) { return { ok: false, motivo: "erro validando template: " + e.message }; }
-}
-
-async function validarConexaoVoipDoWorkspace(conexaoId, workspaceId) {
-  if (!conexaoId || !workspaceId) return { ok: false, motivo: "conexaoId e workspaceId obrigatórios" };
-  try {
-    const { data } = await supabase.from("conexoes_voip").select("*").eq("id", conexaoId).maybeSingle();
-    if (!data) return { ok: false, motivo: "conexão VOIP não encontrada" };
-    if (String(data.workspace_id) !== String(workspaceId)) {
-      console.warn(`🚨 [SEGURANÇA] Tentativa de acesso a conexão VOIP ${conexaoId} (ws ${data.workspace_id}) por ${workspaceId} — bloqueado`);
-      return { ok: false, motivo: "conexão VOIP não pertence a este workspace" };
-    }
-    return { ok: true, conexao: data };
-  } catch (e) { return { ok: false, motivo: "erro validando conexão VOIP: " + e.message }; }
-}
-
-async function validarDisparoDoWorkspace(disparoId, workspaceId) {
-  if (!disparoId || !workspaceId) return { ok: false, motivo: "disparoId e workspaceId obrigatórios" };
-  try {
-    const { data } = await supabase.from("disparos").select("id, workspace_id").eq("id", disparoId).maybeSingle();
-    if (!data) return { ok: false, motivo: "disparo não encontrado" };
-    if (String(data.workspace_id) !== String(workspaceId)) {
-      console.warn(`🚨 [SEGURANÇA] Tentativa de acesso a disparo ${disparoId} (ws ${data.workspace_id}) por ${workspaceId} — bloqueado`);
-      return { ok: false, motivo: "disparo não pertence a este workspace" };
-    }
-    return { ok: true };
-  } catch (e) { return { ok: false, motivo: "erro validando disparo: " + e.message }; }
-}
-
-async function validarLigacaoDoWorkspace(ligacaoId, workspaceId) {
-  if (!ligacaoId || !workspaceId) return { ok: false, motivo: "ligacaoId e workspaceId obrigatórios" };
-  try {
-    const { data } = await supabase.from("ligacoes").select("id, workspace_id").eq("id", ligacaoId).maybeSingle();
-    if (!data) return { ok: false, motivo: "ligação não encontrada" };
-    if (String(data.workspace_id) !== String(workspaceId)) {
-      console.warn(`🚨 [SEGURANÇA] Tentativa de acesso a ligação ${ligacaoId} (ws ${data.workspace_id}) por ${workspaceId} — bloqueado`);
-      return { ok: false, motivo: "ligação não pertence a este workspace" };
-    }
-    return { ok: true };
-  } catch (e) { return { ok: false, motivo: "erro validando ligação: " + e.message }; }
-}
-
-// ─── ROTAS BÁSICAS ───────────────────────────────────────────────────────────
-
-
   Object.assign(ctx, {
-    criarSessaoWebjs,
-    criarSessaoWaba,
-    validarCanalDoWorkspace,
-    validarTemplateDoWorkspace,
-    validarConexaoVoipDoWorkspace,
-    validarDisparoDoWorkspace,
-    validarLigacaoDoWorkspace
+    criarSessaoWebjs
   });
   return ctx;
 };

@@ -1,10 +1,43 @@
-module.exports = function carregar_waba(ctx) {
+module.exports = function carregar_waba_client(ctx) {
   let {
+    sessoes,
     path,
     app,
     supabase,
     validarCanalDoWorkspace
   } = ctx;
+
+function criarSessaoWaba(config) {
+  const canalId = config.canalId;
+  sessoes[canalId] = {
+    canalId,
+    workspaceId: config.workspaceId,
+    tipo: "waba",
+    nome: config.nome,
+    client: null,
+    status: "conectado",
+    qrCode: null,
+    numeroConectado: config.numero,
+    configIA: { ...config },
+    conversas: {},
+    assumidos: new Set()
+  };
+  console.log(`🔗 Canal WABA ${canalId} (${config.nome}) carregado`);
+  return sessoes[canalId];
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// 🔒 HELPERS DE VALIDAÇÃO MULTI-TENANT
+// ═══════════════════════════════════════════════════════════════════════
+// Cada helper verifica se o recurso (canal, template, conexão VOIP, disparo,
+// ligação) pertence ao workspaceId enviado pelo frontend. Se não bater, retorna
+// erro pra rota sem permitir o update/delete/leak.
+//
+// Antes desses helpers, vários endpoints aceitavam só o id do recurso e operavam
+// sem confirmar workspace — atacante via DevTools podia mexer em recursos
+// alheios passando IDs descobertos. Agora cada operação é verificada.
+// ═══════════════════════════════════════════════════════════════════════
+
 
 app.post("/waba/registrar", async (req, res) => {
   const { canalId, pin, workspaceId } = req.body;
@@ -40,14 +73,29 @@ app.post("/waba/registrar", async (req, res) => {
       let subErro = null;
       if (canal.waba_id) {
         try {
+          const webhookUrl = process.env.WABA_WEBHOOK_URL || "https://api.wolfgyn.com.br/webhook/meta";
+          const subscriptionBody = canal.webhook_token
+            ? {
+                override_callback_uri: webhookUrl,
+                verify_token: canal.webhook_token,
+              }
+            : {};
+
           const subResp = await fetch(`https://graph.facebook.com/v19.0/${canal.waba_id}/subscribed_apps`, {
             method: "POST",
-            headers: { "Authorization": `Bearer ${canal.token_waba}` }
+            headers: {
+              "Authorization": `Bearer ${canal.token_waba}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(subscriptionBody),
           });
           const subData = await subResp.json();
           if (subData.success) {
             subscribed = true;
-            console.log(`📡 [WABA] Canal ${canalId}: app inscrito no webhook do WABA ${canal.waba_id}`);
+            console.log(
+              `📡 [WABA] Canal ${canalId}: app inscrito no webhook do WABA ${canal.waba_id}`
+              + (canal.webhook_token ? ` | callback exclusivo: ${webhookUrl}` : " | sem token para callback exclusivo")
+            );
           } else {
             subErro = subData.error?.message || JSON.stringify(subData);
             console.error(`⚠️ [WABA] Canal ${canalId}: subscribed_apps falhou:`, subErro);
@@ -424,11 +472,41 @@ app.post("/waba/testar", async (req, res) => {
 // 🚀 WORKER DE DISPAROS EM MASSA — WebJS
 // ═════════════════════════════════════════════════════════════════════
 
-const DISPAROS_EM_PROGRESSO = new Set();
 
+async function metaTemplateAPI(metodo, wabaId, token, endpoint, body = null) {
+  const graphVersion = process.env.META_GRAPH_VERSION || "v25.0";
+  const url = `https://graph.facebook.com/${graphVersion}/${wabaId}${endpoint}`;
+  const opts = {
+    method: metodo,
+    headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" }
+  };
+  if (body) opts.body = JSON.stringify(body);
+  const resp = await fetch(url, opts);
+  const data = await resp.json();
+  if (data.error) throw new Error(`Meta: ${data.error.message} (code ${data.error.code})`);
+  return data;
+}
+
+function mapearStatusMeta(statusMeta) {
+  const m = {
+    "APPROVED": "aprovado", "PENDING": "pendente", "REJECTED": "rejeitado",
+    "PAUSED": "pausado", "DISABLED": "desativado", "IN_APPEAL": "em_recurso",
+    "PENDING_DELETION": "deletando", "DELETED": "deletado"
+  };
+  return m[statusMeta] || "pendente";
+}
+
+function normalizarMotivoRejeicaoMeta(valor) {
+  const texto = String(valor || "").trim();
+  if (!texto || ["NONE", "NULL", "N/A"].includes(texto.toUpperCase())) return null;
+  return texto;
+}
 
   Object.assign(ctx, {
-    DISPAROS_EM_PROGRESSO
+    criarSessaoWaba,
+    metaTemplateAPI,
+    mapearStatusMeta,
+    normalizarMotivoRejeicaoMeta
   });
   return ctx;
 };

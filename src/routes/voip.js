@@ -473,7 +473,6 @@ console.log(`📞 Módulo VOIP Fase 2c ativo (Twilio Voice SDK por tenant)`);
 
 // ─── STARTUP ─────────────────────────────────────────────────────────────────
 
-
   Object.assign(ctx, {
     testarTwilio,
     testarZenvia,

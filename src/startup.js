@@ -15,40 +15,44 @@ async function restaurarCanaisWebjsNoBoot(canais) {
   const semSessao = canais.filter(canal => !sessaoWebjsSalva(canal.id));
 
   for (const canal of semSessao) {
-    console.log(`💤 Canal ${canal.id} (${canal.nome}) | Tipo: webjs | WS: ${canal.workspace_id} | Sem sessão — aguardando QR`);
+    console.log("[boot] Canal " + canal.id + " (" + canal.nome + ") sem sessao salva - aguardando QR");
   }
   if (comSessao.length === 0) return;
 
-  const tamanhoLote = 2;
-  const intervaloEntreLotesMs = comSessao.length > 10 ? 3000 : 1500;
-  console.log(`⚡ Restaurando ${comSessao.length} canal(is) WebJS em lotes de ${tamanhoLote}`);
+  // Um Chromium por vez. Iniciar varios clientes em paralelo satura CPU/RAM,
+  // faz Runtime.callFunctionOn expirar e deixa inclusive /audios sem resposta.
+  ctx.restauracaoWebjsEmAndamento = true;
+  console.log("[boot] Restaurando " + comSessao.length + " canal(is) WebJS em sequencia");
 
-  for (let inicio = 0; inicio < comSessao.length; inicio += tamanhoLote) {
-    const lote = comSessao.slice(inicio, inicio + tamanhoLote);
-    const configuracoes = await Promise.all(lote.map(async canal => {
+  try {
+    for (let indice = 0; indice < comSessao.length; indice++) {
+      const canal = comSessao[indice];
       try {
         const config = await getConfigCanal(canal.id);
-        return { canal, config };
+        if (!config) continue;
+
+        console.log("[boot] " + (indice + 1) + "/" + comSessao.length + " - restaurando canal " + canal.id + " (" + canal.nome + ")");
+        const sessao = criarSessaoWebjs(config);
+
+        // criarSessaoWebjs e nao bloqueante; aguardar a promise e o que torna
+        // a restauracao realmente serial, em vez de apenas espacada.
+        if (sessao?.inicializacaoPromise) {
+          await sessao.inicializacaoPromise;
+        }
       } catch (erro) {
-        console.error(`❌ [boot] Canal ${canal.id}: erro ao carregar configuração:`, erro.message);
-        return { canal, config: null };
+        console.error("[boot] Canal " + canal.id + ": falha ao restaurar:", erro.message);
       }
-    }));
 
-    for (const { canal, config } of configuracoes) {
-      if (!config) continue;
-      console.log(`▶️ Canal ${canal.id} (${canal.nome}) | Tipo: webjs | WS: ${canal.workspace_id} | Restaurando sessão salva...`);
-      criarSessaoWebjs(config);
+      if (indice + 1 < comSessao.length) {
+        await new Promise(resolve => setTimeout(resolve, 2500));
+      }
     }
 
-    if (inicio + tamanhoLote < comSessao.length) {
-      await new Promise(resolve => setTimeout(resolve, intervaloEntreLotesMs));
-    }
+    console.log("[boot] Restauracao sequencial dos canais WebJS concluida");
+  } finally {
+    ctx.restauracaoWebjsEmAndamento = false;
   }
-
-  console.log(`✅ Todos os canais WebJS salvos foram enviados para restauração`);
 }
-
 app.listen(process.env.PORT || 3001, async () => {
   console.log(`🚀 Wolf WhatsApp rodando na porta ${process.env.PORT || 3001}`);
   console.log(`🐺 Motor de fluxos ativo! | 🎤 Áudios: ${AUDIOS_DIR}`);
